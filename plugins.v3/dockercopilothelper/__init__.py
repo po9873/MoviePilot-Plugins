@@ -2,6 +2,7 @@ import json
 import re
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from html import escape as html_escape
 from typing import Optional, Any, List, Dict, Tuple
@@ -48,7 +49,7 @@ class DockerCopilotHelper(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/po9873/MoviePilot-Plugins/main/icons/Docker_Copilot.png"
     # 插件版本
-    plugin_version = "3.0.8"
+    plugin_version = "3.0.9"
     # 插件作者
     plugin_author = "po9873"
     # 作者主页
@@ -421,6 +422,7 @@ class DockerCopilotHelper(_PluginBase):
         单环境自动更新（TAG异常自动重拉，结果写入更新历史）
         """
         env_name = env["name"]
+        idx = env.get("idx")
         containers = self.get_docker_list(env)
         if not containers:
             return
@@ -430,41 +432,45 @@ class DockerCopilotHelper(_PluginBase):
             for image in images_list:
                 if not image.get("inUsed") and image.get("tag"):
                     self.remove_image(env, image["id"])
-        # 自动更新（每台设备各自勾选的容器）
-        for name in self._auto_map.get(env.get("idx"), []):
-            for container in containers:
-                if container.get("name") != name or not container.get("haveUpdate"):
+        # 自动更新（每台设备各自勾选的容器；「本机全选」开启时按当前列表全部）
+        all_sel = bool(self._auto_all.get(idx))
+        auto_names = None if all_sel else set(self._auto_map.get(idx, []))
+        for container in containers:
+            if not container.get("haveUpdate"):
+                continue
+            name = container.get("name")
+            if not all_sel and name not in auto_names:
+                continue
+            key = self.__active_update_key(env, name)
+            if self.__active_update_running(env, key):
+                logger.info(f"DC助手-自动更新-环境[{env_name}]容器[{name}]已有任务，跳过本轮")
+                continue
+            old_image = str(container.get("usingImage") or "")
+            ok, msg, used_image, task_id = self.__do_update(env, container)
+            if not ok:
+                if "已有任务在执行中" in str(msg):
+                    # 任务可能由上一轮插件实例、dc-panel 或手工操作创建，DC 不返回其 taskID。
+                    # 这不是失败：那个任务正由创建方追踪并会发结果通知，这里静默登记
+                    # 冷却延后重试即可。推「更新失败」纯属误报（旧版本在这里会推送），
+                    # 而且面板和插件同时勾了自动更新时会互相撞车，每轮都推一条。
+                    self.__set_active_update(key, image=used_image, old_image=old_image,
+                                             name=name, busy=True)
+                    logger.info(f"DC助手-自动更新-环境[{env_name}]容器[{name}]已有任务，已延后重试")
                     continue
-                key = self.__active_update_key(env, name)
-                if self.__active_update_running(env, key):
-                    logger.info(f"DC助手-自动更新-环境[{env_name}]容器[{name}]已有任务，跳过本轮")
-                    continue
-                old_image = str(container.get("usingImage") or "")
-                ok, msg, used_image, task_id = self.__do_update(env, container)
-                if not ok:
-                    if "已有任务在执行中" in str(msg):
-                        # 任务可能由上一轮插件实例、dc-panel 或手工操作创建，DC 不返回其 taskID。
-                        # 这不是失败：那个任务正由创建方追踪并会发结果通知，这里静默登记
-                        # 冷却延后重试即可。推「更新失败」纯属误报（旧版本在这里会推送），
-                        # 而且面板和插件同时勾了自动更新时会互相撞车，每轮都推一条。
-                        self.__set_active_update(key, image=used_image, old_image=old_image,
-                                                 name=name, busy=True)
-                        logger.info(f"DC助手-自动更新-环境[{env_name}]容器[{name}]已有任务，已延后重试")
-                        continue
-                    logger.error(f"DC助手-自动更新-环境[{env_name}]容器[{name}]失败：{msg}")
-                    if self._auto_update_notify:
-                        self.post_message(
-                            mtype=MessageType.Plugin,
-                            title=f"【DC助手-自动更新@{env_name}】",
-                            text=f"【{name}】\n更新失败：{msg}")
-                    continue
-                self.__set_active_update(key, task_id=task_id, image=used_image,
-                                         old_image=old_image, name=name)
+                logger.error(f"DC助手-自动更新-环境[{env_name}]容器[{name}]失败：{msg}")
                 if self._auto_update_notify:
                     self.post_message(
                         mtype=MessageType.Plugin,
                         title=f"【DC助手-自动更新@{env_name}】",
-                        text=f"【{name}】\n容器更新任务创建成功\n镜像：{used_image}")
+                        text=f"【{name}】\n更新失败：{msg}")
+                continue
+            self.__set_active_update(key, task_id=task_id, image=used_image,
+                                     old_image=old_image, name=name)
+            if self._auto_update_notify:
+                self.post_message(
+                    mtype=MessageType.Plugin,
+                    title=f"【DC助手-自动更新@{env_name}】",
+                    text=f"【{name}】\n容器更新任务创建成功\n镜像：{used_image}")
                 # 使用独立线程追踪，避免 5 分钟调度线程被大镜像长时间阻塞。
                 # 活跃任务会一直保留到进度终态，下一轮扫描只跳过，不重复提交。
                 if task_id:
@@ -774,10 +780,14 @@ class DockerCopilotHelper(_PluginBase):
         单环境更新通知
         """
         env_name = env["name"]
+        idx = env.get("idx")
         docker_list = self.get_docker_list(env)
-        selected = self._updatable_map.get(env.get("idx"), [])
+        # 「本机全选」开关：开启时按该设备当前容器列表全部纳入，不依赖手动勾选。
+        # 旧逻辑只认 _updatable_map（手动列表），开关纯摆设，关掉设置页就失效。
+        all_sel = bool(self._updatable_all.get(idx))
+        selected = None if all_sel else self._updatable_map.get(idx, [])
         for docker in docker_list:
-            if docker.get("haveUpdate") and docker.get("name") in selected:
+            if docker.get("haveUpdate") and (all_sel or docker.get("name") in selected):
                 if docker.get("usingImage") and not docker["usingImage"].startswith("sha256:"):
                     # 发送通知
                     self.post_message(
@@ -1785,9 +1795,24 @@ p {{ color: #999; }}
         slot_items: Dict[int, List[dict]] = {}
         slot_hints: Dict[int, str] = {}
         changed = False
-        for slot in self._env_slots:
+
+        # 并发拉取各设备容器：原逻辑对每台设备串行调用 DC 接口，20 台设备（尤其有
+        # 离线设备时）会让配置页整页转圈、下拉框半天空白。改用线程池并发拉取，
+        # 总耗时≈最慢一台而非累加。get_docker_list 自带 30s 缓存与离线熔断。
+        def _fetch(slot):
             env = {"idx": slot["idx"], "name": slot["name"], "host": slot["host"], "secretKey": slot["secretKey"]}
-            containers = self.get_docker_list(env)
+            try:
+                return slot["idx"], self.get_docker_list(env)
+            except Exception:
+                return slot["idx"], []
+        fetched: Dict[int, List[dict]] = {}
+        if self._env_slots:
+            with ThreadPoolExecutor(max_workers=min(12, len(self._env_slots))) as _ex:
+                for _idx, _containers in _ex.map(_fetch, self._env_slots):
+                    fetched[_idx] = _containers
+
+        for slot in self._env_slots:
+            containers = fetched.get(slot["idx"], [])
             names = [c.get("name") for c in containers if c.get("name")]
             err = self._dc_err.get(str(slot.get("host") or ""))
             if err:
