@@ -2,7 +2,7 @@ import json
 import re
 import time
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from html import escape as html_escape
 from typing import Optional, Any, List, Dict, Tuple
@@ -49,7 +49,7 @@ class DockerCopilotHelper(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/po9873/MoviePilot-Plugins/main/icons/Docker_Copilot.png"
     # 插件版本
-    plugin_version = "3.0.9"
+    plugin_version = "3.0.10"
     # 插件作者
     plugin_author = "po9873"
     # 作者主页
@@ -102,7 +102,7 @@ class DockerCopilotHelper(_PluginBase):
     _ct_cache_ttl = 30
     # 不可达设备熔断：host -> (时间戳, 原因)。短时间内不再对同一台重复重试
     _down_cache: Dict[str, Any] = {}
-    _down_cache_ttl = 60
+    _down_cache_ttl = 300
     # 更新结果回查的重试次数（容器重建窗口内容器会短暂消失/未运行）
     _verify_retry = 3
     # 容器创建时间字段候选：DC 不同版本字段名不一，逐个试探
@@ -1677,7 +1677,8 @@ p {{ color: #999; }}
                 self.__class__._down_cache[host] = (time.time(), last_err)
         return None
 
-    def get_docker_list(self, env: Dict[str, str], use_cache: bool = True) -> List[Dict[str, Any]]:
+    def get_docker_list(self, env: Dict[str, str], use_cache: bool = True,
+                        retries: int = 3, timeout: int = 6) -> List[Dict[str, Any]]:
         """
         容器列表
 
@@ -1688,13 +1689,15 @@ p {{ color: #999; }}
 
         use_cache：数据页刷新、统计、回查会反复调用本方法；短时间内复用上一次结果，
         避免每台设备每次都打一次网络请求（设备多或有离线设备时页面会一直转圈）。
+        retries/timeout：配置页加载时用更轻量的参数（重试少、超时短），避免一台
+        离线/慢设备把整页拖到十几秒；运行期通知/自动更新仍用默认（更稳）。
         """
         host = str(env.get("host") or "")
         if use_cache:
             cached = self.__class__._ct_cache.get(host)
             if cached and time.time() - cached[0] < self.__class__._ct_cache_ttl:
                 return list(cached[1])
-        data = self.__dc_json(env, "/api/containers")
+        data = self.__dc_json(env, "/api/containers", retries=retries, timeout=timeout)
         if not data:
             # 网络层已由 __dc_json 记录原因；这里兜底一个默认文案
             self._dc_err.setdefault(host, "无响应（地址/端口/密钥任一不对）")
@@ -1799,17 +1802,33 @@ p {{ color: #999; }}
         # 并发拉取各设备容器：原逻辑对每台设备串行调用 DC 接口，20 台设备（尤其有
         # 离线设备时）会让配置页整页转圈、下拉框半天空白。改用线程池并发拉取，
         # 总耗时≈最慢一台而非累加。get_docker_list 自带 30s 缓存与离线熔断。
+        # 配置页用的是更轻量的参数（重试 2 次、超时 4s），并把整页拉取封顶 8 秒：
+        # 到时间还没回来的设备直接标记「加载超时」跳过，不让一台离线设备把整页拖死。
         def _fetch(slot):
             env = {"idx": slot["idx"], "name": slot["name"], "host": slot["host"], "secretKey": slot["secretKey"]}
             try:
-                return slot["idx"], self.get_docker_list(env)
+                return slot["idx"], self.get_docker_list(env, retries=2, timeout=4)
             except Exception:
                 return slot["idx"], []
         fetched: Dict[int, List[dict]] = {}
         if self._env_slots:
+            deadline = time.time() + 8
             with ThreadPoolExecutor(max_workers=min(12, len(self._env_slots))) as _ex:
-                for _idx, _containers in _ex.map(_fetch, self._env_slots):
-                    fetched[_idx] = _containers
+                _futs = {_ex.submit(_fetch, s): s["idx"] for s in self._env_slots}
+                for _fut in as_completed(_futs):
+                    _idx = _futs[_fut]
+                    try:
+                        _i, _cont = _fut.result(timeout=max(0.2, deadline - time.time()))
+                        fetched[_i] = _cont
+                    except Exception:
+                        fetched[_idx] = []
+            # 到封顶时间仍未完成的设备：标记超时，不阻塞页面
+            for s in self._env_slots:
+                if s["idx"] not in fetched:
+                    fetched[s["idx"]] = []
+                    h = str(s.get("host") or "")
+                    if h not in self._dc_err:
+                        self._dc_err[h] = "配置页加载超时（整体上限 8s 已跳过；可刷新本页或到数据页重试）"
 
         for slot in self._env_slots:
             containers = fetched.get(slot["idx"], [])
@@ -1904,6 +1923,10 @@ p {{ color: #999; }}
             })
 
         # 每台设备一组容器勾选
+        # “本机全选”开关与下面的勾选框联动：开关开启时勾选框自动全选且禁用，
+        # 关闭后启用可手动勾选。watch 让翻转开关时当下就生效（无需重开页面）。
+        watch: Dict[str, str] = {}
+
         def slot_select(name_prefix: str, label_prefix: str, hint: str):
             rows = []
             all_prefix = 'updatableall' if name_prefix == 'updatablelist' else 'autoall'
@@ -1911,6 +1934,15 @@ p {{ color: #999; }}
             for slot in self._env_slots:
                 idx = slot["idx"]
                 items = slot_items.get(idx, [])
+                sel = f'{name_prefix}{idx}'
+                sw = f'{all_prefix}{idx}'
+                is_all = bool(all_map.get(idx))
+                # 当前设备容器名（用于开关开启时自动全选；运行时以实时列表为准）
+                names_val = json.dumps(
+                    [it.get("value") for it in items if it.get("value") != "__conn_error__"],
+                    ensure_ascii=False)
+                # 翻转“本机全选”时，当下就把勾选框填成全选（开）或保持原值（关）
+                watch[sw] = (f"formData['{sel}'] = val ? {names_val} : (formData['{sel}'] || [])")
                 rows.append({
                     'component': 'VRow',
                     'content': [
@@ -1923,10 +1955,14 @@ p {{ color: #999; }}
                                     'props': {
                                         'chips': True,
                                         'multiple': True,
-                                        'model': f'{name_prefix}{idx}',
+                                        'model': sel,
                                         'label': f'【{slot["name"]}】{label_prefix}',
                                         'items': items,
-                                        'hint': slot_hints.get(idx) or hint
+                                        # 开关开启时禁用并自动全选；翻转开关当下生效
+                                        'disabled': is_all,
+                                        ':disabled': f"formData['{sw}']",
+                                        'hint': ('本机全选已开启：下方自动全选（禁用），关闭开关后可手动勾选'
+                                                 if is_all else (slot_hints.get(idx) or hint))
                                     }
                                 }
                             ]
@@ -1938,9 +1974,9 @@ p {{ color: #999; }}
                                 {
                                     'component': 'VSwitch',
                                     'props': {
-                                        'model': f'{all_prefix}{idx}',
+                                        'model': sw,
                                         'label': '本机全选',
-                                        'hint': '保存后按该设备当前容器列表自动保持全选'
+                                        'hint': '开启即把该设备当前全部容器纳入（并禁用下方手动勾选）；关闭后可手动选择'
                                     }
                                 }
                             ]
@@ -1972,6 +2008,7 @@ p {{ color: #999; }}
         return [
             {
                 "component": "VForm",
+                "watch": watch,
                 "content": [
                     {
                         'component': 'VRow',
