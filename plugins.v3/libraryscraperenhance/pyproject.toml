@@ -1,7 +1,7 @@
 [project]
 name = "libraryscraperenhance"
-version = "3.0.0"
-description = "媒体库刮削增强 V3：全量/增量/校验刮削+图片/NFO自动补齐"
+version = "3.1.0"
+description = "增量+校验双定时刮削；同名多版本按年份自动校验换源，错版本自动重建"
 dependencies = [
   "apscheduler",
   "pytz",
