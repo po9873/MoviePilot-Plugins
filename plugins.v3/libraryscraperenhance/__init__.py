@@ -120,11 +120,11 @@ class LibraryScraperEnhance(_PluginBase):
     # 插件名称
     plugin_name = "媒体库刮削增强"
     # 插件描述
-    plugin_desc = "增量+校验双定时刮削，占位/空白NFO自动重写，主数据源/演员来源/图片分辨率可选，刮削后自动触发Emby刷新。"
+    plugin_desc = "增量+校验双定时刮削；同名多版本按年份自动校验换源（TMDB/豆瓣），错版本自动重建；占位/空白NFO重写，刮削后自动刷新Emby。"
     # 插件图标
     plugin_icon = "scraper.png"
     # 插件版本
-    plugin_version = "3.0.0"
+    plugin_version = "3.1.0"
     # 插件作者
     plugin_author = "po9873"
     # 作者主页
@@ -1012,9 +1012,15 @@ class LibraryScraperEnhance(_PluginBase):
     def __scrape_wrapper(self, mode: str = "incr"):
         """刮削入口：刮削 -> 按改动条目精确刷新 Emby。"""
         self._scraped_paths = []
+        self._year_fix_count = 0
         try:
             self.__scrape_library(mode)
         finally:
+            if getattr(self, "_year_fix_count", 0):
+                logger.warn(
+                    f"本次共自动纠正 {self._year_fix_count} 部「年份错配」媒体"
+                    f"（已重写 NFO/图片并刷新 Emby，无需人工处理）"
+                )
             try:
                 if self._scraped_paths:
                     self.__emby_refresh_paths(list(dict.fromkeys(self._scraped_paths)))
@@ -1446,11 +1452,25 @@ class LibraryScraperEnhance(_PluginBase):
             overwrite_this = nfo_exists and nfo_problem
         else:
             overwrite_this = nfo_exists and not nfo_has_identity
+        # 【修复·全自动】库内年份体检：已有 NFO 指向的版本年份与目录年份不符
+        # （同名多版本被历史错刮，如「陀枪师姐2021」写成 1998 版 id），
+        # 任何模式都强制重刮 + 覆盖，并由 _scraped_paths 自动精确刷新 Emby。
+        # 这样 incr/verify 日常跑库即能自愈，不依赖人工发现。
+        year_fix = False
+        if target_type == self._target_dir and nfo_has_identity \
+                and mtype != MediaType.MUSIC:
+            if self.__nfo_year_conflict(path, mtype, media_source, media_id):
+                year_fix = True
+                overwrite_this = True
+                self._year_fix_count = getattr(self, "_year_fix_count", 0) + 1
+                logger.warn(
+                    f"⚠ 库内年份错配，自动重建：{path.name}"
+                )
         # 【修复】增量/校验 = 缺什么补什么，已有 NFO/图片一律不动。
         # MP 原生 scraping_option.is_overwrite（文件存在时覆盖）会无视 overwrite=False，
         # 因此用 MISSINGONLY 策略 + overwrite=False 进链，让 MP 只补缺失项。
         # 目录级 recursive=False：只补目录 NFO+图，不递归子文件（子文件另行逐个补）。
-        if mode in ("incr", "verify"):
+        if mode in ("incr", "verify") and not year_fix:
             if target_type == self._target_dir:
                 self.__scrape_missing_files(
                     path=path, mtype=mtype, mode=mode,
@@ -1471,7 +1491,7 @@ class LibraryScraperEnhance(_PluginBase):
                 if nfo_content_ok and nfo_has_identity:
                     logger.info(f"校验模式：NFO 与图片齐全，跳过：{path}")
                     return
-        if nfo_has_identity:
+        if nfo_has_identity and not year_fix:
             logger.info(f"读取到本地 NFO 媒体身份：{media_source.value}:{media_id}")
             mediainfo = self.chain.recognize_media(
                 media_source=media_source,
@@ -1494,6 +1514,24 @@ class LibraryScraperEnhance(_PluginBase):
                             media_id=str(s_id),
                             mtype=MediaType.TV,
                         )
+            # 【修复】NFO 身份指向的版本年份与目录不符（如 2021 目录 NFO 写了 1998 版 id）
+            # → 说明历史刮削写错了，改为按名称+年份重新识别（会走多源校验）。
+            if mediainfo and mtype != MediaType.MUSIC:
+                _py = self.__path_year(path)
+                if self.__year_mismatch(_py, getattr(mediainfo, "year", None)):
+                    logger.warn(
+                        f"NFO 身份年份不符：目录 {_py} vs NFO 指向 "
+                        f"{getattr(mediainfo, 'title', '')}({getattr(mediainfo, 'year', None)})，"
+                        f"改为重新识别"
+                    )
+                    meta = MetaInfoPath(path)
+                    meta.type = mtype
+                    mediainfo = self.__recognize_with_source(meta)
+                    # 重新识别成功后必须覆盖旧 NFO（full 模式下 nfo_problem=False 时
+                    # 原本不会覆盖，错版本 NFO 会一直留着）
+                    if mediainfo:
+                        overwrite_this = True
+                        year_fix = True
         else:
             # 按名称识别（支持指定主数据源）
             meta = MetaInfoPath(path)
@@ -1526,7 +1564,8 @@ class LibraryScraperEnhance(_PluginBase):
         chain = _LibraryScrapingEnhanceChain()
         chain.image_size = self._image_size
         # 增量/校验：MISSINGONLY，已有 NFO/图片不动，只补缺失项
-        if mode in ("incr", "verify"):
+        # （年份错配自动重建时除外，必须允许覆盖）
+        if mode in ("incr", "verify") and not year_fix:
             chain.missing_only = True
         item_path = str(path).replace("\\", "/")
         if target_type == self._target_dir:
@@ -1542,26 +1581,140 @@ class LibraryScraperEnhance(_PluginBase):
                 modify_time=path.stat().st_mtime,
             ),
             mediainfo=mediainfo,
-            overwrite=False if mode in ("incr", "verify") else overwrite_this,
+            overwrite=False if (mode in ("incr", "verify") and not year_fix) else overwrite_this,
         )
         # 本次实际重写了元数据 → 记录路径，刮削结束后精确刷新 Emby 对应条目
         if overwrite_this and hasattr(self, "_scraped_paths"):
             self._scraped_paths.append(str(path))
         logger.info(f"{path} 刮削完成（覆盖={overwrite_this}）")
 
+    @staticmethod
+    def __path_year(path: Path) -> Optional[str]:
+        """从目录/文件名中提取年份（优先取 (YYYY) 形式，其次独立的 4 位年份）。"""
+        try:
+            text = path.name if path.is_dir() else path.stem
+        except Exception:
+            text = str(path)
+        m = re.search(r'[(（]\s*(19|20)\d{2}\s*[)）]', text)
+        if m:
+            return m.group(0).strip('()（） ')
+        m = re.search(r'\b(19|20)\d{2}\b', text)
+        if m:
+            return m.group(0)
+        return None
+
+    @staticmethod
+    def __year_mismatch(meta_year, info_year) -> bool:
+        """
+        判断识别结果年份是否与目录/文件名年份明显不符（相差 >1 年视为不符）。
+        例：目录「陀枪师姐2021」(2021) 被 TMDB 识别成 1998 版 → 不符，应换源。
+        任一方无年份时不判定（避免误伤缺年份的旧片）。
+        """
+        if not meta_year or not info_year:
+            return False
+        try:
+            return abs(int(meta_year) - int(info_year)) > 1
+        except (ValueError, TypeError):
+            return False
+
+    def __nfo_year_conflict(self, path: Path, mtype: MediaType,
+                            media_source, media_id) -> bool:
+        """
+        判断库内已有 NFO 身份指向的版本年份是否与目录年份不符。
+        用于 incr/verify 日常跑库时自动发现"历史错刮的错版本"。
+        """
+        if mtype == MediaType.MUSIC or not (media_source and media_id):
+            return False
+        meta_year = self.__path_year(path)
+        if not meta_year:
+            return False
+        try:
+            mi = self.chain.recognize_media(
+                media_source=media_source, media_id=str(media_id), mtype=mtype)
+        except Exception as err:
+            logger.debug(f"年份体检识别异常：{path.name} -> {err}")
+            return False
+        if not mi:
+            return False
+        if self.__year_mismatch(meta_year, getattr(mi, "year", None)):
+            logger.info(
+                f"年份体检不符：{path.name}（目录 {meta_year}）"
+                f" vs NFO {getattr(mi, 'title', '')}"
+                f"({getattr(mi, 'year', None)})"
+            )
+            return True
+        return False
+
     def __recognize_with_source(self, meta):
-        """按配置的主数据源识别；失败回落自动识别。"""
+        """
+        按配置主数据源识别，并做年份校验：
+          1. 主数据源识别 → 年份相符即用；
+          2. 年份不符 → 依次尝试其他已启用源（TMDB/Douban/Bangumi/AniList）；
+          3. 全部不符 → 返回 None（宁可不刮，也不写错版本）。
+        这是同名多版本（如「陀枪师姐」1998/2021）被错刮的核心修复。
+        """
+        meta_year = getattr(meta, "year", None)
+        title = getattr(meta, "name", None) or getattr(meta, "title", None) or ""
+        tried: List[Any] = []
+
+        def _check(mi, src_name):
+            if not mi:
+                return False
+            info_year = getattr(mi, "year", None)
+            if self.__year_mismatch(meta_year, info_year):
+                logger.warn(
+                    f"识别年份不符：{title}（目录年份 {meta_year}）→ {src_name} 返回 "
+                    f"{getattr(mi, 'title', '')}({info_year})，换源重试"
+                )
+                tried.append((src_name, getattr(mi, "title", ""), info_year))
+                return False
+            return True
+
+        # 1) 主数据源
         if self._main_source:
             src = self.__source_enum(self._main_source)
             if src:
                 try:
                     mediainfo = self.chain.recognize_media(meta=meta, media_source=src)
-                    if mediainfo:
+                    if _check(mediainfo, self._main_source):
                         return mediainfo
-                    logger.info(f"主数据源 {self._main_source} 未识别到，回落自动识别")
+                    if not mediainfo:
+                        logger.info(f"主数据源 {self._main_source} 未识别到，回落自动识别")
                 except Exception as err:
                     logger.warn(f"指定数据源识别异常，回落自动识别：{err}")
-        return self.chain.recognize_media(meta=meta)
+
+        # 2) 自动识别（MP 默认源链）
+        try:
+            mediainfo = self.chain.recognize_media(meta=meta)
+            if _check(mediainfo, "自动"):
+                return mediainfo
+        except Exception as err:
+            logger.warn(f"自动识别异常：{err}")
+
+        # 3) 年份不符 → 逐个试其他源
+        for name in ("TMDB", "Douban", "Bangumi", "AniList"):
+            if self._main_source == name:
+                continue
+            src = self.__source_enum(name)
+            if not src:
+                continue
+            try:
+                mediainfo = self.chain.recognize_media(meta=meta, media_source=src)
+                if _check(mediainfo, name):
+                    logger.info(f"年份校验通过：{title} 由 {name} 源识别为 "
+                                f"{getattr(mediainfo, 'title', '')}({getattr(mediainfo, 'year', None)})")
+                    return mediainfo
+            except Exception as err:
+                logger.debug(f"{name} 源识别异常：{err}")
+                continue
+
+        # 4) 全不符 → 跳过
+        if tried:
+            logger.warning(
+                f"⚠ 识别年份全部不符（目录年份 {meta_year}）：{title}；"
+                f"已尝试 {[t[0] for t in tried]}，跳过刮削以避免写入错误版本"
+            )
+        return None
 
     def __merge_actors(self, path: Path, mtype: MediaType, mediainfo):
         """演员来源：按配置的数据源替换NFO演职员（影视专用；音乐走歌手来源）。"""
@@ -1735,6 +1888,15 @@ class LibraryScraperEnhance(_PluginBase):
             if media_source and media_id:
                 mediainfo = self.chain.recognize_media(
                     media_source=media_source, media_id=str(media_id), mtype=mtype)
+                # 年份体检：NFO 身份年份与目录不符 → 丢弃，改按名称+年份多源识别
+                if mediainfo and mtype != MediaType.MUSIC:
+                    _py = self.__path_year(path)
+                    if self.__year_mismatch(_py, getattr(mediainfo, "year", None)):
+                        logger.warn(
+                            f"目录补图：NFO 年份不符（目录 {_py} vs "
+                            f"{getattr(mediainfo, 'year', None)}），改按名称重新识别"
+                        )
+                        mediainfo = None
             if not mediainfo:
                 meta = MetaInfoPath(path)
                 meta.type = mtype
