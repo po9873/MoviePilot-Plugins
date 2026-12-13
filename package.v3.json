@@ -40,9 +40,15 @@
   },
   "LibraryScraperEnhance": {
     "name": "媒体库刮削增强",
-    "description": "全量/增量/校验三种模式刮削媒体库；自动补齐目录海报、季海报、缩略图与缺失NFO；占位/坏XML自动重写；数据源/演员源/图片分辨率可选；刮削后自动触发Emby刷新。",
-    "labels": "刮削,媒体库,STRM,Emby,NFO",
-    "version": "3.0.0",
+    "description": "增量+校验双定时刮削；同名多版本按年份自动校验换源（TMDB/豆瓣），错版本自动重建；占位/空白NFO重写，刮削后自动刷新Emby。",
+    "labels": [
+      "刮削",
+      "媒体库",
+      "STRM",
+      "Emby",
+      "NFO"
+    ],
+    "version": "3.1.0",
     "icon": "https://raw.githubusercontent.com/po9873/MoviePilot-Plugins/main/icons/libraryscraperenhance.png",
     "author": "po9873",
     "level": 1,
