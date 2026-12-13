@@ -8,6 +8,7 @@ MoviePilot **V3** 第三方插件仓库，**仅适配 V3**（`system_version >= 
 | --- | --- | --- | --- | --- |
 | DC助手V3 | `DockerCopilotHelper` | `plugins.v3/dockercopilothelper` | 3.0.5 | po9873 |
 | CMS通知V3 | `CMSNotify` | `plugins.v3/cmsnotify` | 3.0.0 | po9873 |
+| 媒体库刮削增强 | `LibraryScraperEnhance` | `plugins.v3/libraryscraperenhance` | 3.0.0 | po9873 |
 
 > 两个插件名称都带「V3」后缀，作者署名均为 po9873，图标统一放在本仓库 `icons/` 下。
 
@@ -125,7 +126,7 @@ MoviePilot **V3** 第三方插件仓库，**仅适配 V3**（`system_version >= 
 - 监听 MoviePilot 的 **整理完成**（`TransferComplete`）与 **刮削完成**（`MetadataScrape`）事件，命中目录后通知 CMS 增量同步
 - **跨机器访问**：CMS 地址可填任意可达地址（局域网 IP、容器网关地址等），不限制本机。
   - MoviePilot 在 Docker 里、CMS 在宿主机：填 `http://172.17.0.1:9527`
-  - 两台不同机器：填 CMS 所在机器的实际地址，例如 `http://192.168.6.244:9527`
+  - 两台不同机器：填 CMS 所在机器的实际地址，例如 `http://<CMS主机IP>:9527`
 - 配置项：`cms_domain`（CMS 地址）、`cms_token`（同步 token）、`monitor_dirs`（监控目录，多个换行分隔）、`scrape_metadata`（刮削后也通知）、`only_once`（同路径只通知一次）、`enabled`
 
 ## V3 适配要点（相对 V2 原版）
@@ -141,3 +142,33 @@ MoviePilot **V3** 第三方插件仓库，**仅适配 V3**（`system_version >= 
 本地安装：插件管理 → 上传 `CMS通知V3-手动安装.zip`（zip 根目录为 `cmsnotify/`）。
 
 仓库安装：同上，在市场里搜索 **CMS通知V3**。
+
+---
+
+# 媒体库刮削增强（LibraryScraperEnhance）
+
+媒体库 strm/NFO 刮削增强插件，仅适配 MoviePilot V3。
+
+## 功能
+
+- **三种运行模式**：全量（不跳过）、增量（只补缺失不覆盖）、校验补齐（补缺失 + 重写坏 XML/空白/占位 NFO，正常文件不覆盖）
+- **双定时任务**：增量任务、校验任务各自独立 cron，均可在设置页自定义；留空即关闭，不填用内置默认（增量 `0 4 * * *`，校验 `30 5 * * *`）
+- **图片自动补齐**：目录海报、季海报、单集缩略图；走 MoviePilot 当前配置的数据源（不写死 TMDB），源站日后有了图会自动补上
+- **图片优先中文**：海报/背景/logo 优先中文版本
+- **数据源可选**：主数据源、演员来源、音乐演员来源可选；图片分辨率可选
+- **刮削后刷新 Emby**：精确刷新，不触发全库替换图片
+- **全程中文日志**
+
+## 配置
+
+- `scraper_paths`：刮削根目录（MP 原生目录树，多选、数量不限，本地/云端均可）
+- `exclude_paths`：排除目录（同上）
+- `run_mode`：`full` / `incr` / `verify`
+- `cron_incr` / `cron_verify`：各自 cron，可自定义，留空关闭
+- `emby_host` / `emby_apikey`：Emby 地址与密钥（可选，用于刮削后刷新）
+
+## 安装
+
+本地安装：插件管理 → 上传 `媒体库刮削增强-手动安装.zip`（zip 根目录为 `libraryscraperenhance/`）。
+
+仓库安装：在插件市场添加本仓库地址，搜索 **媒体库刮削增强**。要求 MoviePilot V3、main 分支。
