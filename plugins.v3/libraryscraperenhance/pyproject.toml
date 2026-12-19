@@ -1,9 +1,0 @@
-[project]
-name = "libraryscraperenhance"
-version = "3.1.0"
-description = "增量+校验双定时刮削；同名多版本按年份自动校验换源，错版本自动重建"
-dependencies = [
-  "apscheduler",
-  "pytz",
-  "python-dateutil",
-]

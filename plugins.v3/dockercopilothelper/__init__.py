@@ -49,7 +49,7 @@ class DockerCopilotHelper(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/po9873/MoviePilot-Plugins/main/icons/Docker_Copilot.png"
     # 插件版本
-    plugin_version = "3.0.10"
+    plugin_version = "3.0.11"
     # 插件作者
     plugin_author = "po9873"
     # 作者主页
@@ -1866,61 +1866,82 @@ p {{ color: #999; }}
             self.__update_config()
 
         # 设备行：已填写的槽位 + 一个空白的新槽位（填完保存后自动再出现下一行）
+        # 行标题不带编号（删除中间设备后不会出现 1、2、3、5 的跳号），设备以名称区分；
+        # 内部仍用槽位号定位字段，删除按钮清空三个字段，保存后该设备即被移除。
         filled_ids = sorted(slot["idx"] for slot in self._env_slots)
         next_id = (filled_ids[-1] + 1) if filled_ids else 1
         env_rows = []
         for i in filled_ids + [next_id]:
             is_new = i not in filled_ids
-            env_rows.append({
-                'component': 'VRow',
-                'content': [
-                    {
-                        'component': 'VCol',
-                        'props': {'cols': 12, 'md': 3},
-                        'content': [
-                            {
-                                'component': 'VTextField',
-                                'props': {
-                                    'model': f'name{i}',
-                                    'label': f'设备{i}名称',
-                                    'placeholder': f'DC{i}',
-                                    'hide-details': 'auto'
-                                }
+            row_cols = [
+                {
+                    'component': 'VCol',
+                    'props': {'cols': 12, 'md': 3},
+                    'content': [
+                        {
+                            'component': 'VTextField',
+                            'props': {
+                                'model': f'name{i}',
+                                'label': '设备名称',
+                                'placeholder': 'DC',
+                                'hide-details': 'auto'
                             }
-                        ]
-                    },
-                    {
-                        'component': 'VCol',
-                        'props': {'cols': 12, 'md': 4},
-                        'content': [
-                            {
-                                'component': 'VTextField',
-                                'props': {
-                                    'model': f'host{i}',
-                                    'label': f'服务器地址{i}',
-                                    'placeholder': 'http://dc-host.example:12712',
-                                    'hide-details': 'auto'
-                                }
+                        }
+                    ]
+                },
+                {
+                    'component': 'VCol',
+                    'props': {'cols': 12, 'md': 4},
+                    'content': [
+                        {
+                            'component': 'VTextField',
+                            'props': {
+                                'model': f'host{i}',
+                                'label': '服务器地址',
+                                'placeholder': 'http://dc-host.example:12712',
+                                'hide-details': 'auto'
                             }
-                        ]
-                    },
-                    {
-                        'component': 'VCol',
-                        'props': {'cols': 12, 'md': 5},
-                        'content': [
-                            {
-                                'component': 'VTextField',
-                                'props': {
-                                    'model': f'secretKey{i}',
-                                    'label': f'secretKey{i}',
-                                    'placeholder': '填完保存后自动新增下一行' if is_new else 'DockerCopilot密钥',
-                                    'hide-details': 'auto'
-                                }
+                        }
+                    ]
+                },
+                {
+                    'component': 'VCol',
+                    'props': {'cols': 12, 'md': 4},
+                    'content': [
+                        {
+                            'component': 'VTextField',
+                            'props': {
+                                'model': f'secretKey{i}',
+                                'label': 'secretKey',
+                                'placeholder': '填完保存后自动新增下一行' if is_new else 'DockerCopilot密钥',
+                                'hide-details': 'auto'
                             }
-                        ]
-                    }
-                ]
-            })
+                        }
+                    ]
+                },
+            ]
+            if not is_new:
+                row_cols.append({
+                    'component': 'VCol',
+                    'props': {'cols': 12, 'md': 1,
+                              'style': {'display': 'flex', 'align-items': 'center'}},
+                    'content': [
+                        {
+                            'component': 'VBtn',
+                            'text': '删除',
+                            'props': {
+                                'color': 'error',
+                                'variant': 'tonal',
+                                'block': True,
+                                'onClick': (
+                                    f"(e)=>{{ model.name{i}=''; model.host{i}=''; "
+                                    f"model.secretKey{i}=''; }}"
+                                ),
+                            },
+                        }
+                    ]
+                })
+            env_rows.append({'component': 'VRow', 'content': row_cols})
 
         # 每台设备一组容器勾选
         # “本机全选”开关与下面的勾选框联动：开关开启时勾选框自动全选且禁用，
