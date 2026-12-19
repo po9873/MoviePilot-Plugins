@@ -38,20 +38,5 @@
       "v3.0.0": "V3 版首发，版本号自 3.0.0 重新计数（不沿用原 V2 版本序列）。基于 imaliang 的 V2 版「CMS通知」适配，V3 版由 po9873 维护。改动：导入路径迁移到 app.sdk.*（app.core/app.utils/app.log 在 V3 已移除）；事件注册改为显式 EventType.TransferComplete 与 EventType.MetadataScrape；事件负载改为直接读取 V3 契约对象属性；修复 token 错误时仍误报「通知成功」（改为解析响应体 code 字段）；修复刮削分支取 fileitem 对象而非 storage 导致永不命中的 bug；配置页补充跨机器访问说明；插件名称标明 V3，图标迁移至本仓库。"
     },
     "system_version": ">=3.0.0"
-  },
-  "LibraryScraperEnhance": {
-    "name": "媒体库刮削增强",
-    "description": "增量+校验双定时刮削；同名多版本按年份自动校验换源（TMDB/豆瓣），错版本自动重建；占位/空白NFO重写，刮削后自动刷新Emby。",
-    "labels": "刮削,媒体库,STRM,Emby,NFO",
-    "version": "3.1.0",
-    "icon": "https://raw.githubusercontent.com/po9873/MoviePilot-Plugins/main/icons/libraryscraperenhance.png",
-    "author": "po9873",
-    "level": 1,
-    "release": true,
-    "history": {
-      "v3.0.0": "V3首发：全量/增量/校验三模式定时任务（cron可自定义，缺省内置默认）；仅缺失增量、占位/坏XML/空白NFO自动重写；目录海报、季海报、单集缩略图按MP当前数据源自动补齐（源站日后有图自动补）；图片优先中文；演员来源可选；刮削后精确刷新Emby；全程中文日志。",
-      "v3.1.0": "修复同名多版本错刮：识别后按目录年份校验，主源不符自动换源（TMDB→豆瓣等），全部不符则跳过不写入；日常增量/校验跑库时自动体检库内已有NFO，发现年份错配（如「陀枪师姐2021」写成1998版）自动重建NFO+图片并刷新Emby，无需人工排查。"
-    },
-    "system_version": ">=3.0.0"
   }
 }
