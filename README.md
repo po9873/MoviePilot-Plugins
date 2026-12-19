@@ -128,14 +128,6 @@ MoviePilot **V3** 第三方插件仓库，**仅适配 V3**（`system_version >= 
   - 两台不同机器：填 CMS 所在机器的实际地址，例如 `http://<CMS主机IP>:9527`
 - 配置项：`cms_domain`（CMS 地址）、`cms_token`（同步 token）、`monitor_dirs`（监控目录，多个换行分隔）、`scrape_metadata`（刮削后也通知）、`only_once`（同路径只通知一次）、`enabled`
 
-## V3 适配要点（相对 V2 原版）
-
-- 导入路径迁移到 `app.sdk.*`（V3 已移除 `app.core` / `app.utils` / `app.log`）
-- 事件注册改为显式 `EventType.TransferComplete` 与 `EventType.MetadataScrape`（V3 不再支持空参数全量捕获）
-- 事件负载改为直接读取 V3 契约对象属性（`TransferInfo` / `FileURI`）
-- 修复 token 错误时仍误报「通知成功」：改为解析响应体 `code` 字段（0 / 200 才算成功）
-- 修复刮削分支取错对象（`fileitem` 而非 `storage`）导致永不命中的 bug
-
 ## 安装（CMS通知V3）
 
 本地安装：插件管理 → 上传 `CMS通知V3-手动安装.zip`（zip 根目录为 `cmsnotify/`）。
