@@ -8,8 +8,9 @@ MoviePilot **V3** 第三方插件仓库，**仅适配 V3**（`system_version >= 
 | --- | --- | --- | --- | --- |
 | DC助手V3 | `DockerCopilotHelper` | `plugins.v3/dockercopilothelper` | 3.0.11 | po9873 |
 | CMS通知V3 | `CMSNotify` | `plugins.v3/cmsnotify` | 3.0.1 | po9873 |
+| 媒体库刮削增强 | `LibraryScraperEnhance` | `plugins.v3/libraryscraperenhance` | 3.2.0 | po9873 |
 
-> 两个插件名称都带「V3」后缀，作者署名均为 po9873，图标统一放在本仓库 `icons/` 下。
+> 作者署名均为 po9873，图标统一放在本仓库 `icons/` 下。
 
 ## 安装方法（通过 MoviePilot 插件市场）
 
@@ -19,7 +20,7 @@ MoviePilot **V3** 第三方插件仓库，**仅适配 V3**（`system_version >= 
    https://github.com/po9873/MoviePilot-Plugins
    ```
    （地址必须是 `https://github.com/<owner>/<repo>` 形式，不要带 `/tree/main` 等后缀，否则会被静默丢弃）
-3. 保存后回到插件市场，刷新列表，搜索 **DC助手V3** 或 **CMS通知V3** → 安装
+3. 保存后回到插件市场，刷新列表，搜索 **DC助手V3**、**CMS通知V3** 或 **媒体库刮削增强** → 安装
 4. 以后有新版本，在插件页点「更新」即可自动升级（版本号以 `package.v3.json` 为准）
 
 > 要求：MoviePilot **V3**（`system_version >= 3.0.0`）。V2 版 MoviePilot 无法安装本仓库插件。
@@ -31,6 +32,7 @@ MoviePilot **V3** 第三方插件仓库，**仅适配 V3**（`system_version >= 
 
 - `DC助手V3-手动安装.zip` → 根目录 `dockercopilothelper/`
 - `CMS通知V3-手动安装.zip` → 根目录 `cmsnotify/`
+- `媒体库刮削增强-手动安装.zip` → 根目录 `libraryscraperenhance/`
 
 也可以自行打包：进入 `plugins.v3/` 目录，把对应插件目录打包为 zip（`zip -r xxx.zip dockercopilothelper`）。
 

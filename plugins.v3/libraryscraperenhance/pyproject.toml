@@ -1,0 +1,9 @@
+[project]
+name = "libraryscraperenhance"
+version = "3.2.0"
+description = "媒体库刮削增强 V3：全量/增量/校验刮削+图片/NFO自动补齐"
+dependencies = [
+  "apscheduler",
+  "pytz",
+  "python-dateutil",
+]
