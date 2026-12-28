@@ -263,7 +263,7 @@ class LibraryScraperEnhance(_PluginBase):
     plugin_name = "媒体库刮削增强"
     plugin_desc = "对媒体库进行刮削，补齐缺失元数据和图片。"
     plugin_icon = "scraper.png"
-    plugin_version = "3.2.0"
+    plugin_version = "3.2.1"
     plugin_author = "po9873"
     author_url = ""
     plugin_config_prefix = "libraryscraperenhance_"
@@ -1514,6 +1514,14 @@ class LibraryScraperEnhance(_PluginBase):
         finally:
             self.__leave_mode("cd2fix")
     def __cd2_fix_run_inner(self):
+        try:
+            self.__local_heal_from_mirror()
+        except Exception as err:
+            logger.debug(f"本地自愈异常：{err}")
+        try:
+            self.__uuid_sweep_remote()
+        except Exception as err:
+            logger.debug(f"随机名轮扫异常：{err}")
         cli = self.__cd2_get_client()
         if cli is None:
             logger.warn("CloudDrive2联动修复：无法连接 CloudDrive2，跳过")
@@ -1555,7 +1563,7 @@ class LibraryScraperEnhance(_PluginBase):
             return False
         if cls._MIRROR_NAME_BAN_RE.match(name):
             return False
-        if low.endswith((".lse-new", ".tmp", ".partial", ".crdownload",
+        if low.endswith((".lse-new", ".lse-heal", ".tmp", ".partial", ".crdownload",
                          ".download", ".bak")) or ".tmp." in low:
             return False
         return True
@@ -1778,12 +1786,14 @@ class LibraryScraperEnhance(_PluginBase):
                 return ""
             changed = False
             bad_change = False
+            bad_names = []
             for name in names:
                 meta = files.get(name) or {}
                 fp = dir_path / name
                 if not fp.exists():
                     changed = True
                     bad_change = True
+                    bad_names.append(name)
                     break
                 st = fp.stat()
                 same = True
@@ -1803,9 +1813,25 @@ class LibraryScraperEnhance(_PluginBase):
                     changed = True
                     if not self._cms_file_still_ok(fp):
                         bad_change = True
+                        bad_names.append(name)
                         break
             if not changed:
                 return ""
+            if bad_change:
+                # 先尝试从回传目标只读复制回本地（同步程序回放网盘事件删了本地文件时）：
+                # 网盘里是完好的，直接复制回来即可，不必重刮再回传（否则又触发网盘事件死循环）
+                rdir = self.__mirror_target(dir_path)
+                if rdir is not None and bad_names:
+                    restored_all = True
+                    for name in bad_names:
+                        if not self.__restore_local_from_remote(rdir / name, dir_path / name):
+                            restored_all = False
+                            break
+                    if restored_all:
+                        self.__cms_guard_record_dir(dir_path)
+                        self.__cms_guard_save(force=True)
+                        logger.info(f"CMS回写保护：本地被删文件已从回传目标恢复，跳过重刮：{path}")
+                        return ""
             if not bad_change:
                 # 内容变了但仍是合法中文 NFO/有效图片：多半是插件自身刚补写但尚未回传
                 # （例如上次任务中断没走到回传），不是 CMS 覆盖损坏。刷新指纹跳过强制重刮，
@@ -2299,6 +2325,249 @@ class LibraryScraperEnhance(_PluginBase):
             return int(remote_size) == int(size)
         except Exception:
             return False
+    @staticmethod
+    def __same_file_content(src: Path, dst: Path) -> bool:
+        """按内容逐块比对两个文件是否完全一致（用于避免无意义覆盖网盘挂载文件）。"""
+        try:
+            if not dst.exists() or int(dst.stat().st_size) != int(src.stat().st_size):
+                return False
+            with open(src, "rb") as a, open(dst, "rb") as b:
+                while True:
+                    ca = a.read(1024 * 256)
+                    cb = b.read(1024 * 256)
+                    if ca != cb:
+                        return False
+                    if not ca:
+                        return True
+        except Exception:
+            return False
+    def __restore_local_from_remote(self, remote: Path, local: Path) -> bool:
+        """把回传目标里的文件（网盘挂载点）复制回本地，不向网盘写入，不产生网盘事件。"""
+        tmp = None
+        try:
+            if not remote.exists() or not remote.is_file():
+                return False
+            rsize = int(remote.stat().st_size)
+            if rsize <= 0:
+                return False
+            suf = local.suffix.lower()
+            if suf in (".jpg", ".jpeg", ".png", ".webp") and not self.__image_content_ok(remote):
+                return False
+            local.parent.mkdir(parents=True, exist_ok=True)
+            tmp = local.with_name(local.name + ".lse-heal")
+            with open(remote, "rb") as rf, open(tmp, "wb") as wf:
+                shutil.copyfileobj(rf, wf, 1024 * 256)
+                wf.flush()
+            if int(tmp.stat().st_size) != rsize:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return False
+            try:
+                shutil.copystat(remote, tmp)
+            except Exception:
+                pass
+            os.replace(tmp, local)
+            return True
+        except Exception:
+            try:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return False
+    def __local_heal_from_mirror(self):
+        """本地自愈：同步程序回放网盘事件删掉本地文件后，从回传目标只读复制回本地。"""
+        if not self.__mirror_ready():
+            return
+        try:
+            guard = self.__cms_guard_load()
+            dirs = guard.get("dirs") or {}
+            now = time.time()
+            restored = 0
+            dirs_fixed = 0
+            touched_dirs = 0
+            for dir_key, entry in list(dirs.items()):
+                if not isinstance(entry, dict):
+                    continue
+                uploaded_at = float(entry.get("uploaded_at") or 0)
+                if uploaded_at and now - uploaded_at > 172800:
+                    continue
+                files = entry.get("files") or {}
+                if not files:
+                    continue
+                dpath = Path(dir_key)
+                try:
+                    if not dpath.is_dir():
+                        continue
+                except Exception:
+                    continue
+                touched_dirs += 1
+                try:
+                    self.__clean_uuid_junk_in_dir(dpath)
+                except Exception:
+                    pass
+                try:
+                    rdir = self.__mirror_target(dpath)
+                    if rdir is None:
+                        continue
+                    fixed_here = 0
+                    for name in list(files.keys()):
+                        fp = dpath / name
+                        try:
+                            if fp.exists() and int(fp.stat().st_size) > 0:
+                                continue
+                        except Exception:
+                            continue
+                        if self.__restore_local_from_remote(rdir / name, fp):
+                            restored += 1
+                            fixed_here += 1
+                            if restored >= 500:
+                                break
+                    if fixed_here:
+                        dirs_fixed += 1
+                        try:
+                            self.__cms_guard_record_dir(dpath)
+                        except Exception:
+                            pass
+                except Exception as err:
+                    logger.warn(f"本地自愈：处理目录失败 {dpath} -> {err}")
+                if restored >= 500:
+                    break
+            if restored:
+                self.__cms_guard_save(force=True)
+                logger.info(
+                    f"本地自愈：从回传目标恢复缺失文件 {restored} 个（{dirs_fixed} 个目录，"
+                    f"扫描 {touched_dirs} 个目录）"
+                )
+        except Exception as err:
+            logger.warn(f"本地自愈异常：{err}")
+            try:
+                logger.warn(f"本地自愈进度：已恢复 {locals().get('restored', 0)} 个文件，"
+                            f"扫描到 {locals().get('touched_dirs', 0)} 个目录")
+            except Exception:
+                pass
+    @classmethod
+    def __is_uuid_junk(cls, name: str) -> bool:
+        """是否为随机长串命名的临时残留文件（图片/NFO）。"""
+        try:
+            p = Path(name)
+            if p.suffix.lower() not in cls._MIRROR_EXTS:
+                return False
+            return bool(cls._UUID_NAME_RE.match(p.stem))
+        except Exception:
+            return False
+
+    def __clean_uuid_junk_in_dir(self, dpath: Path, min_age: float = 60.0) -> int:
+        """删除目录里的随机长串命名临时残留（本地目录或回传目标目录均可）。"""
+        removed = 0
+        try:
+            if not dpath or not dpath.is_dir():
+                return 0
+            now = time.time()
+            with os.scandir(dpath) as it:
+                for e in it:
+                    try:
+                        if not e.is_file(follow_symlinks=False):
+                            continue
+                        if not self.__is_uuid_junk(e.name):
+                            continue
+                        st = e.stat(follow_symlinks=False)
+                        if now - float(st.st_mtime) < min_age:
+                            continue
+                        os.remove(e.path)
+                        removed += 1
+                        logger.info(f"清理随机名残留：{Path(e.path)}")
+                    except Exception as err:
+                        logger.debug(f"清理随机名残留失败 {dpath}/{e.name} -> {err}")
+        except Exception as err:
+            logger.debug(f"清理随机名残留列目录失败 {dpath} -> {err}")
+        return removed
+
+    def __uuid_sweep_remote(self, limit: int = 200):
+        """轮扫设置的刮削目录，清理回传目标里随机长串命名的临时残留（每次限量，排除清单不管）。"""
+        if not self.__mirror_ready() or str(self._mirror_storage) != "local":
+            return
+        # 只在插件设置的刮削目录范围内清理；排除清单里的目录不管
+        keys = []
+        try:
+            _sp = self._scraper_paths
+            roots = [str(x) for x in _sp if x] if isinstance(_sp, (list, tuple)) \
+                else [x for x in str(_sp or "").split("\n") if x]
+            roots = [x.rstrip("/") for x in roots]
+            _ex = self._exclude_paths
+            exl = [str(x).rstrip("/") for x in _ex if x] if isinstance(_ex, (list, tuple)) \
+                else [x.rstrip("/") for x in str(_ex or "").split("\n") if x]
+
+            def _excluded(k: str) -> bool:
+                return any(k == e or k.startswith(e + "/") for e in exl)
+
+            _seen = set()
+            for r in roots:
+                if not r or _excluded(r):
+                    continue
+                try:
+                    if not Path(r).is_dir():
+                        continue
+                except Exception:
+                    continue
+                if r not in _seen:
+                    _seen.add(r)
+                    keys.append(r)
+                for cur, sub, _fs in os.walk(r):
+                    sub[:] = [d for d in sorted(sub)
+                              if not d.startswith(".")
+                              and not _excluded(os.path.join(cur, d).replace("\\", "/"))]
+                    for d in sub:
+                        p = os.path.join(cur, d).replace("\\", "/")
+                        if p in _seen:
+                            continue
+                        _seen.add(p)
+                        keys.append(p)
+        except Exception as err:
+            logger.debug(f"随机名轮扫：枚举设置目录异常 {err}")
+        if not keys:
+            try:
+                guard = self.__cms_guard_load()
+                keys = sorted((guard.get("dirs") or {}).keys())
+            except Exception as err:
+                logger.debug(f"随机名轮扫：读取保护记录失败 {err}")
+                return
+        if not keys:
+            return
+        keys = sorted(set(keys))
+        cursor_file = self.__cms_guard_file().with_name("uuid_sweep.json")
+        cursor = 0
+        try:
+            if cursor_file.exists():
+                cursor = int(json.loads(cursor_file.read_text(encoding="utf-8") or "{}").get("cursor", 0))
+        except Exception:
+            cursor = 0
+        if cursor < 0 or cursor >= len(keys):
+            cursor = 0
+        total_removed = 0
+        scanned = 0
+        idx = cursor
+        for _ in range(min(int(limit or 60), len(keys))):
+            dpath = Path(keys[idx])
+            idx = (idx + 1) % len(keys)
+            scanned += 1
+            try:
+                rdir = self.__mirror_target(dpath)
+                if rdir is not None:
+                    total_removed += self.__clean_uuid_junk_in_dir(rdir)
+            except Exception as err:
+                logger.debug(f"随机名轮扫失败 {dpath} -> {err}")
+        try:
+            cursor_file.write_text(json.dumps({"cursor": idx, "updated_at": time.time()}), encoding="utf-8")
+        except Exception:
+            pass
+        if total_removed:
+            logger.info(f"随机名轮扫：清理回传目标残留 {total_removed} 个（本次扫 {scanned} 个目录）")
+        else:
+            logger.debug(f"随机名轮扫：本次扫 {scanned} 个目录，无残留")
+
     def __mirror_dir(self, local_dir: Path):
         """目录级回传：把该目录下的 NFO/图片同步到目标存储。"""
         if not self.__mirror_ready() or not local_dir:
@@ -2400,11 +2669,23 @@ class LibraryScraperEnhance(_PluginBase):
                         _cur = local_index.get(local_file.name)
                     elif remote_file.exists():
                         _cur = remote_file.stat().st_size
+                    if _cur is None:
+                        try:
+                            _cur = remote_file.stat().st_size
+                        except Exception:
+                            _cur = None
                     _force = self._mirror_force or \
                         str(remote_file) in (self._mirror_unconfirmed or {})
-                    if _cur is not None and not _force and int(_cur) == int(size):
-                        stat["skip"] += 1
-                        continue
+                    if _cur is not None and int(_cur) == int(size):
+                        if not _force:
+                            stat["skip"] += 1
+                            continue
+                        # 强制模式也要先比对内容：内容一致就不重写。
+                        # 通过网盘挂载点覆盖文件会触发网盘「删除+改名」事件，
+                        # 同步程序回放这些事件会把本地图片/元数据删掉。
+                        if self.__same_file_content(local_file, remote_file):
+                            stat["skip"] += 1
+                            continue
                     _widx += 1
                     # 每批文件数完全取自插件设置；设为 0 表示不在目录中途确认，等目录结束统一确认
                     _confirm_batch = int(self._mirror_batch or 0)
@@ -2545,6 +2826,13 @@ class LibraryScraperEnhance(_PluginBase):
             self.__cms_guard_record_dir(local_dir)
         except Exception as err:
             logger.debug(f"CMS防循环记录失败：{local_dir} -> {err}")
+        try:
+            # 上传后立刻清掉本目录里随机长串命名的临时残留（网盘挂载写入中断留下的旧账）
+            self.__clean_uuid_junk_in_dir(local_dir)
+            if is_local_target:
+                self.__clean_uuid_junk_in_dir(remote_dir)
+        except Exception as err:
+            logger.debug(f"清理随机名残留异常：{local_dir} -> {err}")
         try:
             self.__cd2_reap_failed()
         except Exception as err:
@@ -4352,7 +4640,7 @@ class LibraryScraperEnhance(_PluginBase):
                     # 源站确实没有的图（如缺根目录季海报）不能每轮都算改动造成空转
                     with self._scrape_state_lock:
                         self.__acceptance_clear_dir(path)
-                self._scraped_paths.append(str(path))
+                    self._scraped_paths.append(str(path))
                 if _cms_repair:
                     # 本地修复后刷新指纹，下次增量不再把本次修复当成 CMS 覆盖
                     self.__cms_guard_record_dir(path)
